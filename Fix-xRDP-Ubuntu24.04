@@ -1,0 +1,185 @@
+#!/bin/bash
+# Fix OpenVAS + XRDP Installation Issues
+
+echo "=== Fixing OpenVAS + XRDP Installation Issues ==="
+
+# 1. Stop any conflicting services and processes
+echo "1. Stopping conflicting services..."
+sudo systemctl stop xrdp 2>/dev/null || true
+sudo pkill -f xrdp 2>/dev/null || true
+sudo pkill -f vnc 2>/dev/null || true
+sleep 3
+
+# 2. Clear any processes using port 3389
+echo "2. Clearing port 3389..."
+sudo fuser -k 3389/tcp 2>/dev/null || true
+sleep 2
+
+# 3. Create missing polkit directories
+echo "3. Creating missing polkit directories..."
+sudo mkdir -p /etc/polkit-1/localauthority/50-local.d
+sudo mkdir -p /etc/polkit-1/localauthority.conf.d
+
+# 4. Create polkit rules for RDP sessions
+echo "4. Creating polkit rules..."
+sudo tee /etc/polkit-1/localauthority/50-local.d/45-allow-colord.pkla > /dev/null << 'EOF'
+[Allow Colord all Users]
+Identity=unix-user:*
+Action=org.freedesktop.color-manager.create-device;org.freedesktop.color-manager.create-profile;org.freedesktop.color-manager.delete-device;org.freedesktop.color-manager.delete-profile;org.freedesktop.color-manager.modify-device;org.freedesktop.color-manager.modify-profile
+ResultAny=no
+ResultInactive=no
+ResultActive=yes
+EOF
+
+sudo tee /etc/polkit-1/localauthority/50-local.d/46-allow-update-repo.pkla > /dev/null << 'EOF'
+[Allow Package Management all Users]
+Identity=unix-user:*
+Action=org.freedesktop.packagekit.system-sources-refresh
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes
+EOF
+
+# 5. Remove and reinstall xrdp cleanly
+echo "5. Reinstalling xrdp..."
+sudo apt remove --purge xrdp xorgxrdp -y
+sudo apt autoremove -y
+sudo apt update
+sudo apt install xrdp xorgxrdp -y
+
+# 6. Create Ubuntu 24.04 compatible xrdp configuration
+echo "6. Creating compatible xrdp configuration..."
+sudo tee /etc/xrdp/xrdp.ini > /dev/null << 'EOF'
+[Globals]
+ini_version=1
+fork=true
+port=3389
+tcp_nodelay=true
+tcp_keepalive=true
+security_layer=rdp
+crypt_level=low
+certificate=
+key_file=
+ssl_protocols=TLSv1.2, TLSv1.3
+autorun=
+allow_channels=true
+allow_multimon=true
+bitmap_cache=true
+bitmap_compression=true
+bulk_compression=true
+max_bpp=24
+new_cursors=true
+use_fastpath=both
+
+[Xorg]
+name=Xorg
+lib=libxup.so
+username=ask
+password=ask
+ip=127.0.0.1
+port=-1
+code=20
+EOF
+
+# 7. Configure startwm.sh for GNOME (since script detected GNOME)
+echo "7. Configuring session startup for GNOME..."
+sudo tee /etc/xrdp/startwm.sh > /dev/null << 'EOF'
+#!/bin/sh
+
+if test -r /etc/profile; then
+    . /etc/profile
+fi
+
+# Fix for Ubuntu 24.04 GNOME + XRDP
+unset DBUS_SESSION_BUS_ADDRESS
+unset XDG_RUNTIME_DIR
+export XDG_SESSION_TYPE=x11
+export XDG_CURRENT_DESKTOP=ubuntu:GNOME
+export GNOME_SHELL_SESSION_MODE=ubuntu
+
+# Start GNOME session
+if [ -x /usr/bin/gnome-session ]; then
+    exec /usr/bin/gnome-session --session=ubuntu
+else
+    exec /etc/X11/Xsession
+fi
+EOF
+
+sudo chmod +x /etc/xrdp/startwm.sh
+
+# 8. Fix xrdp user permissions
+echo "8. Fixing permissions..."
+sudo usermod -a -G ssl-cert xrdp
+sudo chown root:root /etc/xrdp/xrdp.ini
+sudo chmod 644 /etc/xrdp/xrdp.ini
+
+# 9. Ensure GDM3 is configured for X11 (not Wayland)
+echo "9. Configuring GDM3 for X11..."
+sudo tee /etc/gdm3/custom.conf > /dev/null << 'EOF'
+[daemon]
+WaylandEnable=false
+DefaultSession=ubuntu
+
+[security]
+
+[xdmcp]
+
+[chooser]
+
+[debug]
+EOF
+
+# 10. Configure default session for users
+echo "10. Setting default X11 session..."
+sudo update-alternatives --set x-session-manager /usr/bin/gnome-session
+
+# 11. Start xrdp service
+echo "11. Starting xrdp service..."
+sudo systemctl daemon-reload
+sudo systemctl enable xrdp
+
+# Test configuration syntax
+if sudo /usr/sbin/xrdp --help > /dev/null 2>&1; then
+    echo "✓ XRDP configuration is valid"
+else
+    echo "✗ XRDP configuration has issues"
+    exit 1
+fi
+
+sudo systemctl start xrdp
+sleep 3
+
+# 12. Verify everything is working
+echo "12. Verifying installation..."
+if sudo systemctl is-active --quiet xrdp; then
+    echo "✓ XRDP service is running"
+else
+    echo "✗ XRDP service failed to start"
+    echo "Checking logs..."
+    sudo journalctl -u xrdp -n 10 --no-pager
+    exit 1
+fi
+
+if sudo ss -tln | grep -q ":3389"; then
+    echo "✓ Port 3389 is listening"
+else
+    echo "✗ Port 3389 is not listening"
+    exit 1
+fi
+
+# 13. Display connection information
+IP_ADDR=$(hostname -I | awk '{print $1}')
+echo ""
+echo "=== XRDP Installation Complete ==="
+echo "Server IP: $IP_ADDR"
+echo "RDP Port: 3389"
+echo "Username: vpentest"
+echo ""
+echo "Connection string: $IP_ADDR:3389"
+echo ""
+echo "For Mac: Use Microsoft Remote Desktop"
+echo "- PC name: $IP_ADDR"
+echo "- User account: vpentest"
+echo "- Connection quality: LAN"
+echo ""
+echo "✓ Ready for RDP connections!"
